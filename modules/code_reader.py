@@ -101,6 +101,15 @@ def get_file_stats(directory_path: str) -> dict:
     return {"total_files": len(files), "extensions": extensions}
 
 
+def get_file_list(directory_path: str) -> list[str]:
+    """対象ファイルの相対パスリストを返す"""
+    dir_path = Path(directory_path)
+    if not dir_path.exists() or not dir_path.is_dir():
+        return []
+    files = _collect_code_files(dir_path)
+    return [str(f.relative_to(dir_path)) for f in files]
+
+
 def _collect_code_files(base_dir: Path) -> list[Path]:
     """対象ファイルを再帰収集してパスリストを返す（除外ディレクトリはスキップ）"""
     result: list[Path] = []

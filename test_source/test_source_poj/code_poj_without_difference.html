@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>名寄せ作業支援画面</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            margin: 20px;
+            background-color: #f5f6f8;
+            color: #333;
+        }
+        .container {
+            max-width: 800px;
+            margin: 0 auto;
+            background-color: #fff;
+            padding: 24px;
+            border-radius: 8px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        h1, h2 {
+            font-size: 1.2rem;
+            border-bottom: 2px solid #0056b3;
+            padding-bottom: 8px;
+            margin-bottom: 16px;
+        }
+        .form-group {
+            display: flex;
+            align-items: center;
+            margin-bottom: 16px;
+        }
+        .form-group label {
+            width: 120px;
+            font-weight: bold;
+        }
+        .form-group label .required {
+            color: red;
+            font-size: 0.8rem;
+            margin-left: 4px;
+        }
+        .form-group input {
+            padding: 8px;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+            width: 200px;
+        }
+        .btn-search {
+            background-color: #0056b3;
+            color: #fff;
+            border: none;
+            padding: 10px 24px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 1rem;
+        }
+        .btn-search:hover {
+            background-color: #004494;
+        }
+        .message-area {
+            margin-top: 16px;
+            padding: 12px;
+            border-radius: 4px;
+            display: none;
+        }
+        .message-area.error {
+            background-color: #f8d7da;
+            color: #721c24;
+            border: 1px solid #f5c6cb;
+            display: block;
+        }
+        .message-area.info {
+            background-color: #d1ecf1;
+            color: #0c5460;
+            border: 1px solid #bee5eb;
+            display: block;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 20px;
+        }
+        th, td {
+            border: 1px solid #ddd;
+            padding: 12px;
+            text-align: left;
+        }
+        th {
+            background-color: #f0f0f0;
+            font-weight: bold;
+        }
+        #result-section {
+            display: none; /* 初期状態は非表示 */
+            margin-top: 32px;
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>名寄せ作業支援画面</h1>
+
+    <form id="search-form">
+        <div class="form-group">
+            <label for="target_name">氏名 <span class="required">※必須</span></label>
+            <input type="text" id="target_name" name="target_name" placeholder="例: 山田 太郎" required>
+        </div>
+        <div class="form-group">
+            <label for="target_kana">氏名カナ <span class="required">※必須</span></label>
+            <input type="text" id="target_kana" name="target_kana" placeholder="例: ヤマダ タロウ" required>
+        </div>
+        <div class="form-group">
+            <label for="target_birthday">生年月日 <span class="required">※必須</span></label>
+            <input type="date" id="target_birthday" name="target_birthday" required>
+        </div>
+        <button type="submit" class="btn-search">検索する</button>
+    </form>
+
+    <div id="message-area" class="message-area"></div>
+
+    <div id="result-section">
+        <h2>検索結果</h2>
+        <table id="result-table">
+            <thead>
+                <tr>
+                    <th>顧客番号</th>
+                    <th>氏名</th>
+                    <th>氏名カナ</th>
+                    <th>生年月日</th>
+                </tr>
+            </thead>
+            <tbody id="result-tbody">
+                </tbody>
+        </table>
+    </div>
+</div>
+
+<script>
+document.getElementById('search-form').addEventListener('submit', async function(e) {
+    e.preventDefault();
+
+    // エラーメッセージと結果エリアをリセット
+    const messageArea = document.getElementById('message-area');
+    const resultSection = document.getElementById('result-section');
+    const tbody = document.getElementById('result-tbody');
+    messageArea.className = 'message-area';
+    messageArea.textContent = '';
+    resultSection.style.display = 'none';
+    tbody.innerHTML = '';
+
+    // 入力値の取得とトリミング処理（セキュリティ・運用上の配慮に基づく）
+    // 全角スペースも正規表現でトリミング対象にする
+    const rawName = document.getElementById('target_name').value;
+    const rawKana = document.getElementById('target_kana').value;
+    const rawBirthday = document.getElementById('target_birthday').value;
+
+    const target_name = rawName.replace(/^[\s　]+|[\s　]+$/g, '');
+    const target_kana = rawKana.replace(/^[\s　]+|[\s　]+$/g, '');
+    const target_birthday = rawBirthday.replace(/^[\s　]+|[\s　]+$/g, '');
+
+    // バリデーションチェック (必須項目の漏れ)
+    if (!target_name || !target_kana || !target_birthday) {
+        showMessage('氏名、氏名カナ、生年月日はすべて必須です。', 'error');
+        return;
+    }
+
+    // APIリクエスト用のデータ準備
+    const requestData = {
+        target_name: target_name,
+        target_kana: target_kana,
+        target_birthday: target_birthday
+    };
+
+    try {
+        // ※実際は fetch('/api/v1/customer/search-nayose', {...}) を行いますが、
+        // 今回は動作確認用のモック（擬似レスポンス）を実装しています。
+        const response = await mockApiCall(requestData);
+
+        if (response.status === 200) {
+            renderTable(response.data);
+        } else if (response.status === 404) {
+            showMessage('一致するデータはありません（新規登録可）', 'info');
+        } else if (response.status === 400) {
+            showMessage('入力値に不備があります。', 'error');
+        } else {
+            showMessage('システムエラーが発生しました。管理者にお問い合わせください。', 'error');
+        }
+
+    } catch (error) {
+        showMessage('通信エラーが発生しました。', 'error');
+    }
+});
+
+function showMessage(text, type) {
+    const messageArea = document.getElementById('message-area');
+    messageArea.textContent = text;
+    messageArea.className = `message-area ${type}`;
+}
+
+function renderTable(data) {
+    const resultSection = document.getElementById('result-section');
+    const tbody = document.getElementById('result-tbody');
+    
+    data.forEach(customer => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+            <td>${escapeHTML(customer.customer_id)}</td>
+            <td>${escapeHTML(customer.name)}</td>
+            <td>${escapeHTML(customer.kana)}</td>
+            <td>${escapeHTML(customer.birthday)}</td>
+        `;
+        tbody.appendChild(tr);
+    });
+
+    resultSection.style.display = 'block';
+}
+
+// XSS対策のサニタイズ関数
+function escapeHTML(str) {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// --- 動作確認用のモックAPI関数 ---
+// ヤマダ タロウ で検索した時だけ結果を返し、それ以外は404を返す仕様
+function mockApiCall(data) {
+    return new Promise((resolve) => {
+        setTimeout(() => {
+            if (data.target_name === '山田太郎' || data.target_kana === 'ヤマダタロウ') {
+                resolve({
+                    status: 200,
+                    data: [
+                        {
+                            customer_id: 'CUST-0012345',
+                            name: '山田 太郎',
+                            kana: 'ヤマダ タロウ',
+                            birthday: '1990-01-01'
+                        }
+                    ]
+                });
+            } else {
+                resolve({ status: 404, data: [] });
+            }
+        }, 500); // 0.5秒の擬似ローディング
+    });
+}
+</script>
+</body>
+</html>

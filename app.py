@@ -6,13 +6,16 @@ Anthropic Claude API を使用します。
 """
 
 import os
+import shutil
+import tempfile
+import zipfile
 import streamlit as st
 from datetime import datetime
 from pathlib import Path
 import pandas as pd
 
 from modules.document_parser import parse_document
-from modules.code_reader import read_source_code, get_file_stats
+from modules.code_reader import read_source_code, get_file_stats, get_file_list
 from modules.difference_checker import (
     check_differences,
     extract_items_from_doc,
@@ -155,6 +158,9 @@ _DEFAULTS = {
     "design_doc_content": "",  # 設計書の解析済みテキスト
     "extracted_items": [],     # LLMが抽出した仕様項目
     "source_path": "",
+    "source_display_name": "",  # 表示用ソース名（パスまたはZIPファイル名）
+    "source_zip_name": "",      # 再アップロード検知用ZIPファイル名
+    "source_tempdir": "",       # ZIP展開先の一時ディレクトリ
     "file_list": [],
     "selected_model": DEFAULT_MODEL,
     "api_key": _default_api_key,
@@ -444,26 +450,52 @@ def _show_check_page():
         unsafe_allow_html=True,
     )
 
-    col_input, col_btn = st.columns([6, 1])
+    tab_path, tab_zip = st.tabs(["📁 ディレクトリパスを指定", "📦 ZIPファイルをアップロード（ドラッグ＆ドロップ可）"])
 
-    with col_input:
-        source_path = st.text_input(
-            "ソースコードパス",
-            value=st.session_state.source_path,
-            placeholder="例）/Users/yourname/project/my-source-code",
-            label_visibility="collapsed",
+    with tab_path:
+        col_input, col_btn = st.columns([6, 1])
+        with col_input:
+            path_val = st.session_state.source_path if not st.session_state.source_zip_name else ""
+            typed_path = st.text_input(
+                "ソースコードパス",
+                value=path_val,
+                placeholder="例）/Users/yourname/project/my-source-code",
+                label_visibility="collapsed",
+            )
+        with col_btn:
+            if st.button("📁 参照", use_container_width=True):
+                _open_folder_dialog()
+        if typed_path:
+            st.session_state.source_path = typed_path
+            st.session_state.source_display_name = typed_path
+            st.session_state.source_zip_name = ""
+
+    with tab_zip:
+        uploaded_zip = st.file_uploader(
+            "ソースコードのZIPファイルをドラッグ＆ドロップするか選択してください",
+            type=["zip"],
+            label_visibility="visible",
         )
-        st.session_state.source_path = source_path
+        if uploaded_zip:
+            if st.session_state.source_zip_name != uploaded_zip.name:
+                if st.session_state.source_tempdir:
+                    shutil.rmtree(st.session_state.source_tempdir, ignore_errors=True)
+                tmpdir = tempfile.mkdtemp(prefix="diff_tool_src_")
+                with zipfile.ZipFile(uploaded_zip) as z:
+                    z.extractall(tmpdir)
+                st.session_state.source_tempdir = tmpdir
+                st.session_state.source_zip_name = uploaded_zip.name
+                st.session_state.source_path = tmpdir
+                st.session_state.source_display_name = uploaded_zip.name
+            st.success(f"✅ **{uploaded_zip.name}** を展開しました")
 
-    with col_btn:
-        if st.button("📁 参照", use_container_width=True):
-            _open_folder_dialog()
-
+    source_path = st.session_state.source_path
     if source_path:
         p = Path(source_path)
         if p.exists() and p.is_dir():
             try:
                 stats = get_file_stats(source_path)
+                file_names = get_file_list(source_path)
                 ext_summary = ", ".join(
                     f"{ext}({n})" for ext, n in sorted(stats["extensions"].items())
                 )
@@ -471,12 +503,15 @@ def _show_check_page():
                     f"✅ **{stats['total_files']}** 個のファイルを検出しました  "
                     f"（{ext_summary}）"
                 )
+                with st.expander(f"対象ファイル一覧（{len(file_names)} 件）を確認"):
+                    for name in file_names:
+                        st.code(name, language=None)
             except Exception as e:
                 st.error(f"エラー: {e}")
         else:
             st.warning("⚠️ 指定されたディレクトリが見つかりません")
     else:
-        st.caption("ソースコードのルートディレクトリのパスを入力してください。")
+        st.caption("ソースコードのルートディレクトリのパスを入力するか、ZIPをアップロードしてください。")
 
     st.markdown("<br>", unsafe_allow_html=True)
 
@@ -595,6 +630,27 @@ def _show_results_inline():
     st.markdown("---")
     st.subheader("差分チェック結果")
 
+    # ── 比較対象の情報パネル ────────────────────────────────
+    doc_name = st.session_state.design_doc_name
+    source_label = st.session_state.get("source_display_name") or st.session_state.source_path
+    file_list = st.session_state.file_list
+    st.markdown(
+        f"""
+        <div style="background:#F0F9FF; border:1px solid #BAE6FD; border-radius:10px;
+                    padding:0.9rem 1.2rem; margin-bottom:1rem; font-size:0.92rem;">
+          <div style="display:flex; gap:2rem; flex-wrap:wrap;">
+            <div><span style="color:#0369A1; font-weight:700;">📄 設計書：</span>
+                 <span style="color:#0C4A6E;">{doc_name}</span></div>
+            <div><span style="color:#0369A1; font-weight:700;">💻 ソース：</span>
+                 <span style="color:#0C4A6E;">{source_label}</span>
+                 <span style="color:#6B7280; margin-left:0.5rem;">（{len(file_list)} ファイル）</span></div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # ── サマリーカウント ─────────────────────────────────────
     total = len(results)
     high_n = sum(1 for r in results if r.get("severity") == "High")
     medium_n = sum(1 for r in results if r.get("severity") == "Medium")
@@ -610,13 +666,15 @@ def _show_results_inline():
 
     st.markdown("<br>", unsafe_allow_html=True)
 
+    # ── テーブル（重要度列を追加）────────────────────────────
     st.markdown(
         """
         <div class="tbl-header">
-          <div style="display:grid; grid-template-columns:2fr 1fr 3fr 1.1fr; gap:0.5rem;">
+          <div style="display:grid; grid-template-columns:2fr 1fr 2.5fr 0.85fr 0.85fr; gap:0.5rem;">
             <span>設計書の項目</span>
             <span>Code側の状態</span>
             <span>差分</span>
+            <span>重要度</span>
             <span>結果</span>
           </div>
         </div>
@@ -631,10 +689,11 @@ def _show_results_inline():
         st.markdown(
             f"""
             <div class="tbl-row" style="border-left: 4px solid {border_color};">
-              <div style="display:grid; grid-template-columns:2fr 1fr 3fr 1.1fr; gap:0.5rem; align-items:start;">
+              <div style="display:grid; grid-template-columns:2fr 1fr 2.5fr 0.85fr 0.85fr; gap:0.5rem; align-items:start;">
                 <span style="font-weight:600">{item['item_name']}</span>
                 <span style="color:#374151">{item.get('code_status', '不明')}</span>
                 <span style="color:#374151">{item.get('difference', '')}</span>
+                <span>{_severity_badge_html(severity)}</span>
                 <span>{_badge_html(status)}</span>
               </div>
             </div>
@@ -644,15 +703,16 @@ def _show_results_inline():
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    df = pd.DataFrame(results)[["item_name", "code_status", "difference", "status"]].rename(
-        columns={
-            "item_name": "設計書の項目",
-            "code_status": "Code側の状態",
-            "difference": "差分",
-            "status": "結果",
-        }
-    )
-    csv = df.to_csv(index=False, encoding="utf-8-sig")
+    df_export = pd.DataFrame(results)
+    export_cols = [c for c in ["item_name", "code_status", "difference", "severity", "status"] if c in df_export.columns]
+    df_export = df_export[export_cols].rename(columns={
+        "item_name": "設計書の項目",
+        "code_status": "Code側の状態",
+        "difference": "差分",
+        "severity": "重要度",
+        "status": "結果",
+    })
+    csv = df_export.to_csv(index=False, encoding="utf-8-sig")
     st.download_button(
         "⬇️ 結果をCSVでダウンロード",
         data=csv,

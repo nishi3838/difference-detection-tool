@@ -18,10 +18,14 @@ from modules.document_parser import parse_document
 from modules.code_reader import read_source_code, get_file_stats, get_file_list
 from modules.difference_checker import (
     check_differences,
+    count_check_chunks,
+    count_extract_chunks,
     extract_items_from_doc,
     get_available_models,
+    CATEGORY_ORDER,
     DEFAULT_MODEL,
 )
+from modules.run_history import load_history, save_history_entry
 
 # ────────────────────────────────────────────────────────────
 # ページ設定
@@ -136,6 +140,30 @@ div[data-testid="stButton"] button[kind="primary"] {
 div[data-testid="stButton"] button[kind="primary"]:hover {
     background: #4338CA;
 }
+
+[data-testid="stFileUploaderDropzone"] {
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 0.6rem;
+    min-height: 180px;
+    padding: 2rem !important;
+    border: 2px dashed #C7D2FE !important;
+    border-radius: 12px !important;
+    background: #F5F5FF;
+    transition: border-color 0.15s, background 0.15s;
+}
+[data-testid="stFileUploaderDropzone"]:hover {
+    border-color: #4F46E5 !important;
+    background: #EFEEFF;
+}
+[data-testid="stFileUploaderDropzoneInstructions"] {
+    text-align: center;
+}
+[data-testid="stFileUploaderDropzone"] button {
+    padding: 0.6rem 1.6rem !important;
+    font-size: 1rem !important;
+}
 </style>
 """,
     unsafe_allow_html=True,
@@ -162,8 +190,15 @@ _DEFAULTS = {
     "source_zip_name": "",      # 再アップロード検知用ZIPファイル名
     "source_tempdir": "",       # ZIP展開先の一時ディレクトリ
     "file_list": [],
+    "file_count": 0,
     "selected_model": DEFAULT_MODEL,
     "api_key": _default_api_key,
+    "extracting": False,        # ①「次へ：仕様項目を抽出」処理中フラグ
+    "extract_error": None,
+    "extract_warnings": [],     # 並列抽出で一部チャンクが失敗した場合の警告
+    "checking": False,          # ②「差分チェックを開始」処理中フラグ
+    "check_error": None,
+    "check_warnings": [],       # 並列差分チェックで一部チャンクが失敗した場合の警告
 }
 for key, val in _DEFAULTS.items():
     if key not in st.session_state:
@@ -237,6 +272,28 @@ def _render_sidebar():
             """
         )
 
+        st.markdown("---")
+        st.markdown("### 📜 実行履歴")
+        history = load_history()
+        if not history:
+            st.caption("まだ実行履歴がありません。")
+        else:
+            for entry in reversed(history[-15:]):
+                summary = entry["summary"]
+                label = f"{entry['timestamp'][5:16].replace('T', ' ')}　{entry['design_doc_name']}"
+                tooltip = (
+                    f"🔴High {summary['high']} ／ 🟡Medium {summary['medium']} ／"
+                    f" 🔵Low {summary['low']} ／ ✅一致 {summary['ok']}"
+                )
+                if st.button(label, key=f"hist_{entry['id']}", use_container_width=True, help=tooltip):
+                    st.session_state.results = entry["results"]
+                    st.session_state.design_doc_name = entry["design_doc_name"]
+                    st.session_state.source_display_name = entry["source_label"]
+                    st.session_state.file_count = entry["file_count"]
+                    st.session_state.check_warnings = []
+                    st.session_state.page = "check"
+                    st.rerun()
+
 
 # ════════════════════════════════════════════════════════════
 # ① アップロードページ
@@ -288,59 +345,110 @@ def _show_upload_page():
 
     st.markdown("<br>", unsafe_allow_html=True)
 
+    if st.session_state.extract_error:
+        st.error(f"❌ {st.session_state.extract_error}")
+
     if st.button(
         "次へ：仕様項目を抽出 →",
         type="primary",
         use_container_width=True,
-        disabled=not uploaded_file,
+        disabled=not uploaded_file or st.session_state.extracting,
     ):
+        st.session_state.extracting = True
+        st.session_state.extract_error = None
+        st.rerun()
+
+    if st.session_state.extracting:
         _run_extract(uploaded_file)
+        st.session_state.extracting = False
+        st.rerun()
+
+
+def _make_progress_panels(n: int):
+    """
+    並列ワーカーの数 n に応じた進捗表示エリアを作成する。
+    n が1（並列処理されない場合）はワーカー表示のない単一エリアを返す。
+    """
+    if n <= 1:
+        return [st.empty()]
+
+    cols = st.columns(n)
+    boxes = []
+    for i, col in enumerate(cols):
+        col.caption(f"ワーカー {i + 1}")
+        boxes.append(col.empty())
+    return boxes
+
+
+def _consume_chunked_stream(stream, boxes):
+    """
+    chunk_index 付きイベントを生成するジェネレータを消費し、
+    各ワーカーパネルにストリーミング内容をリアルタイム表示する。
+
+    Returns:
+        (data, warnings, error_message)
+    """
+    texts: dict[int, str] = {}
+    show_worker_label = len(boxes) > 1
+    for chunk in stream:
+        idx = chunk.get("chunk_index", 0)
+        box = boxes[idx] if idx < len(boxes) else None
+
+        if chunk["type"] == "progress":
+            texts[idx] = texts.get(idx, "") + chunk["content"]
+            if box is not None:
+                box.code(texts[idx][-300:], language=None)
+        elif chunk["type"] == "chunk_done":
+            if box is not None:
+                label = f"ワーカー{idx + 1}: " if show_worker_label else ""
+                if chunk["ok"]:
+                    box.success(f"{label}完了")
+                else:
+                    box.error(f"{label}エラー")
+        elif chunk["type"] == "result":
+            return chunk["data"], chunk.get("warnings", []), None
+        elif chunk["type"] == "error":
+            return None, [], chunk["message"]
+
+    return None, [], None
 
 
 def _run_extract(uploaded_file):
-    """設計書をパース → LLMで仕様項目を抽出してレビューページへ遷移する"""
+    """設計書をパース → LLMで仕様項目を並列抽出してレビューページへ遷移する"""
     status_msg = st.empty()
-    progress_box = st.empty()
 
     try:
         status_msg.info("📄 設計書を解析中...")
         design_content = parse_document(uploaded_file)
         if not design_content.strip():
-            st.error("設計書の内容を抽出できませんでした。ファイル形式と内容を確認してください。")
+            st.session_state.extract_error = "設計書の内容を抽出できませんでした。ファイル形式と内容を確認してください。"
             return
 
         model = st.session_state.selected_model
         status_msg.info(f"🤖 Claude ({model}) で仕様項目を抽出中...  しばらくお待ちください。")
+        boxes = _make_progress_panels(count_extract_chunks(design_content))
 
-        response_text = ""
-        items = None
+        stream = extract_items_from_doc(design_content, model=model, api_key=st.session_state.api_key)
+        items, warnings, error = _consume_chunked_stream(stream, boxes)
+        status_msg.empty()
 
-        for chunk in extract_items_from_doc(design_content, model=model, api_key=st.session_state.api_key):
-            if chunk["type"] == "progress":
-                response_text += chunk["content"]
-                display = response_text[-600:] if len(response_text) > 600 else response_text
-                progress_box.code(display, language=None)
-            elif chunk["type"] == "result":
-                items = chunk["data"]
-                progress_box.empty()
-                status_msg.empty()
-            elif chunk["type"] == "error":
-                progress_box.empty()
-                status_msg.empty()
-                st.error(f"❌ {chunk['message']}")
-                return
+        if error:
+            st.session_state.extract_error = error
+            return
 
         if items is not None:
             st.session_state.design_doc_content = design_content
             st.session_state.design_doc_name = uploaded_file.name
             st.session_state.extracted_items = items
+            st.session_state.extract_warnings = warnings
             st.session_state.page = "review"
+            st.session_state.extracting = False
             st.rerun()
         else:
-            st.error("仕様項目の抽出に失敗しました。")
+            st.session_state.extract_error = "仕様項目の抽出に失敗しました。"
 
     except Exception as e:
-        st.error(f"❌ 予期しないエラーが発生しました: {e}")
+        st.session_state.extract_error = f"予期しないエラーが発生しました: {e}"
 
 
 # ════════════════════════════════════════════════════════════
@@ -365,6 +473,7 @@ def _show_review_page():
 
     if st.button("← 戻る（設計書を変更）"):
         st.session_state.page = "upload"
+        st.session_state.extract_error = None
         st.rerun()
 
     st.markdown("<br>", unsafe_allow_html=True)
@@ -387,14 +496,19 @@ def _show_review_page():
 
     st.caption(f"設計書: **{doc_name}**")
 
+    for warning in st.session_state.get("extract_warnings") or []:
+        st.warning(f"⚠️ {warning}")
+
     if not items:
         st.warning("仕様項目が抽出できませんでした。設計書の内容を確認してください。")
     else:
         st.info(f"**{len(items)} 件** の仕様項目が抽出されました。")
 
         df = pd.DataFrame(items).rename(
-            columns={"item_name": "項目名", "description": "仕様内容"}
+            columns={"item_name": "項目名", "category": "カテゴリ", "description": "仕様内容"}
         )
+        cols_order = [c for c in ["項目名", "カテゴリ", "仕様内容"] if c in df.columns]
+        df = df[cols_order]
         st.dataframe(df, use_container_width=True, hide_index=True, height=400)
 
     st.markdown("<br>", unsafe_allow_html=True)
@@ -432,6 +546,8 @@ def _show_check_page():
     if st.button("← 戻る（項目を確認）"):
         st.session_state.page = "review"
         st.session_state.results = []
+        st.session_state.check_error = None
+        st.session_state.check_warnings = []
         st.rerun()
 
     st.markdown("<br>", unsafe_allow_html=True)
@@ -531,53 +647,62 @@ def _show_check_page():
 
     can_check = bool(source_path and Path(source_path).is_dir())
 
+    if st.session_state.check_error:
+        st.error(f"❌ {st.session_state.check_error}")
+
     if st.button(
         "🔍 差分チェックを開始",
         type="primary",
         use_container_width=True,
-        disabled=not can_check,
+        disabled=not can_check or st.session_state.checking,
     ):
-        _run_check(source_path)
+        st.session_state.checking = True
+        st.session_state.check_error = None
+        st.rerun()
 
     if not can_check and source_path:
         st.info("💡 有効なソースコードディレクトリのパスを入力してください")
+
+    if st.session_state.checking:
+        _run_check(source_path)
+        st.session_state.checking = False
+        st.rerun()
 
     if st.session_state.results:
         _show_results_inline()
 
 
 def _open_folder_dialog():
-    """macOS の osascript でフォルダ選択ダイアログを開く"""
+    """OS のネイティブダイアログ（tkinter）でフォルダ選択ダイアログを開く"""
     try:
-        import subprocess
+        import tkinter
+        from tkinter import filedialog
 
-        result = subprocess.run(
-            ["osascript", "-e", 'tell app "Finder" to POSIX path of (choose folder with prompt "ソースコードのフォルダを選択")'],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        folder = result.stdout.strip().rstrip("/")
+        root = tkinter.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        folder = filedialog.askdirectory(title="ソースコードのフォルダを選択")
+        root.destroy()
+
         if folder:
             st.session_state.source_path = folder
+            st.session_state.source_display_name = folder
+            st.session_state.source_zip_name = ""
             st.rerun()
-    except subprocess.TimeoutExpired:
-        pass
     except Exception:
         st.warning("フォルダ選択ダイアログを開けませんでした。直接パスを入力してください。")
 
 
 def _run_check(source_path: str):
-    """ソースコード読み込み → DeepSeek による差分検出を実行する"""
+    """ソースコード読み込み → Claude による差分検出を並列実行する"""
     design_content = st.session_state.design_doc_content
     status_msg = st.empty()
-    progress_box = st.empty()
 
     try:
         status_msg.info("💻 ソースコードを読み込み中...")
         source_content, file_list = read_source_code(source_path)
         if not source_content.strip():
-            st.error("ソースコードを読み込めませんでした。ディレクトリとファイルを確認してください。")
+            st.session_state.check_error = "ソースコードを読み込めませんでした。ディレクトリとファイルを確認してください。"
             return
 
         model = st.session_state.selected_model
@@ -585,42 +710,42 @@ def _run_check(source_path: str):
             f"🤖 Claude ({model}) で差分を分析中..."
             f"  — {len(file_list)} 個のファイルを検査します。しばらくお待ちください。"
         )
+        boxes = _make_progress_panels(count_check_chunks(st.session_state.extracted_items or None))
 
-        response_text = ""
-        results = None
-
-        for chunk in check_differences(
+        stream = check_differences(
             design_content,
             source_content,
             model=model,
             api_key=st.session_state.api_key,
             extracted_items=st.session_state.extracted_items or None,
-        ):
-            if chunk["type"] == "progress":
-                response_text += chunk["content"]
-                display = response_text[-600:] if len(response_text) > 600 else response_text
-                progress_box.code(display, language=None)
-            elif chunk["type"] == "result":
-                results = chunk["data"]
-                progress_box.empty()
-                status_msg.empty()
-            elif chunk["type"] == "error":
-                progress_box.empty()
-                status_msg.empty()
-                st.error(f"❌ {chunk['message']}")
-                return
+        )
+        results, warnings, error = _consume_chunked_stream(stream, boxes)
+        status_msg.empty()
+
+        if error:
+            st.session_state.check_error = error
+            return
 
         if results:
             st.session_state.results = results
+            st.session_state.check_warnings = warnings
             st.session_state.file_list = file_list
+            st.session_state.file_count = len(file_list)
+            save_history_entry(
+                design_doc_name=st.session_state.design_doc_name,
+                source_label=st.session_state.get("source_display_name") or source_path,
+                file_count=len(file_list),
+                results=results,
+            )
+            st.session_state.checking = False
             st.rerun()
         else:
-            st.error("差分チェック結果を取得できませんでした。")
+            st.session_state.check_error = "差分チェック結果を取得できませんでした。"
 
     except FileNotFoundError as e:
-        st.error(f"❌ {e}")
+        st.session_state.check_error = str(e)
     except Exception as e:
-        st.error(f"❌ 予期しないエラーが発生しました: {e}")
+        st.session_state.check_error = f"予期しないエラーが発生しました: {e}"
 
 
 def _show_results_inline():
@@ -630,10 +755,13 @@ def _show_results_inline():
     st.markdown("---")
     st.subheader("差分チェック結果")
 
+    for warning in st.session_state.get("check_warnings") or []:
+        st.warning(f"⚠️ {warning}")
+
     # ── 比較対象の情報パネル ────────────────────────────────
     doc_name = st.session_state.design_doc_name
     source_label = st.session_state.get("source_display_name") or st.session_state.source_path
-    file_list = st.session_state.file_list
+    file_count = st.session_state.get("file_count", len(st.session_state.get("file_list", [])))
     st.markdown(
         f"""
         <div style="background:#F0F9FF; border:1px solid #BAE6FD; border-radius:10px;
@@ -643,7 +771,7 @@ def _show_results_inline():
                  <span style="color:#0C4A6E;">{doc_name}</span></div>
             <div><span style="color:#0369A1; font-weight:700;">💻 ソース：</span>
                  <span style="color:#0C4A6E;">{source_label}</span>
-                 <span style="color:#6B7280; margin-left:0.5rem;">（{len(file_list)} ファイル）</span></div>
+                 <span style="color:#6B7280; margin-left:0.5rem;">（{file_count} ファイル）</span></div>
           </div>
         </div>
         """,
@@ -666,47 +794,63 @@ def _show_results_inline():
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # ── テーブル（重要度列を追加）────────────────────────────
-    st.markdown(
-        """
-        <div class="tbl-header">
-          <div style="display:grid; grid-template-columns:2fr 1fr 2.5fr 0.85fr 0.85fr; gap:0.5rem;">
-            <span>設計書の項目</span>
-            <span>Code側の状態</span>
-            <span>差分</span>
-            <span>重要度</span>
-            <span>結果</span>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    # ── カテゴリごとのセクション ──────────────────────────────
+    categories_present = [c for c in CATEGORY_ORDER if any(r.get("category", "その他") == c for r in results)]
 
-    for item in results:
-        severity = item.get("severity", "N/A")
-        status = item["status"]
-        border_color = _severity_border_color(severity)
+    for category in categories_present:
+        cat_results = [r for r in results if r.get("category", "その他") == category]
+
+        cat_issue_n = sum(1 for r in cat_results if r.get("status") == "問題あり")
+        cat_review_n = sum(1 for r in cat_results if r.get("status") == "要確認")
+        cat_ok_n = sum(1 for r in cat_results if r.get("status") == "一致")
         st.markdown(
-            f"""
-            <div class="tbl-row" style="border-left: 4px solid {border_color};">
-              <div style="display:grid; grid-template-columns:2fr 1fr 2.5fr 0.85fr 0.85fr; gap:0.5rem; align-items:start;">
-                <span style="font-weight:600">{item['item_name']}</span>
-                <span style="color:#374151">{item.get('code_status', '不明')}</span>
-                <span style="color:#374151">{item.get('difference', '')}</span>
-                <span>{_severity_badge_html(severity)}</span>
-                <span>{_badge_html(status)}</span>
+            f"#### 📂 {category}　"
+            f"<span style='font-size:0.85rem; color:#6B7280; font-weight:400;'>"
+            f"（{len(cat_results)} 件 ／ ⚠️問題あり {cat_issue_n} ／ ℹ️要確認 {cat_review_n} ／ ✅一致 {cat_ok_n}）</span>",
+            unsafe_allow_html=True,
+        )
+
+        st.markdown(
+            """
+            <div class="tbl-header">
+              <div style="display:grid; grid-template-columns:2fr 1fr 2.5fr 0.85fr 0.85fr; gap:0.5rem;">
+                <span>設計書の項目</span>
+                <span>Code側の状態</span>
+                <span>差分</span>
+                <span>重要度</span>
+                <span>結果</span>
               </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-    st.markdown("<br>", unsafe_allow_html=True)
+        for item in cat_results:
+            severity = item.get("severity", "N/A")
+            status = item["status"]
+            border_color = _severity_border_color(severity)
+            st.markdown(
+                f"""
+                <div class="tbl-row" style="border-left: 4px solid {border_color};">
+                  <div style="display:grid; grid-template-columns:2fr 1fr 2.5fr 0.85fr 0.85fr; gap:0.5rem; align-items:start;">
+                    <span style="font-weight:600">{item['item_name']}</span>
+                    <span style="color:#374151">{item.get('code_status', '不明')}</span>
+                    <span style="color:#374151">{item.get('difference', '')}</span>
+                    <span>{_severity_badge_html(severity)}</span>
+                    <span>{_badge_html(status)}</span>
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        st.markdown("<br>", unsafe_allow_html=True)
 
     df_export = pd.DataFrame(results)
-    export_cols = [c for c in ["item_name", "code_status", "difference", "severity", "status"] if c in df_export.columns]
+    export_cols = [c for c in ["item_name", "category", "code_status", "difference", "severity", "status"] if c in df_export.columns]
     df_export = df_export[export_cols].rename(columns={
         "item_name": "設計書の項目",
+        "category": "カテゴリ",
         "code_status": "Code側の状態",
         "difference": "差分",
         "severity": "重要度",
